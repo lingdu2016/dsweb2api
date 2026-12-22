@@ -4,11 +4,11 @@
 
 > 上游是把 DeepSeek 网页端转换为 API 的非官方项目，使用它可能违反 DeepSeek 服务条款，账号有被限制或封禁的风险。请自行评估。
 
-下文的 `<用户名>/<仓库名>` 请换成你自己的，镜像地址一律使用小写。
+本仓库镜像地址：`ghcr.io/lingdu2016/dsweb2api:latest`。
 
 ## 1. 仓库结构
 
-```
+```text
 .
 ├── .github/workflows/build-image.yml
 ├── .dockerignore
@@ -21,8 +21,11 @@
 仓库页面 → **Actions** → **Build image** → **Run workflow**。手动触发总是会构建。
 
 其他触发方式：
+
 - 推送 `Dockerfile`、`.dockerignore` 或工作流文件到 `main`。
-- 定时任务每 6 小时检查一次上游，提交和版本 Tag 都已构建过则跳过。GitHub 的定时任务可能延迟；公开仓库 60 天没有活动时会被自动停用，需到 Actions 页面重新启用。
+- **每月 25 日北京时间 11:00（UTC 03:00）自动检查上游更新。** 如果上游提交和版本 Tag 都已经构建过，则跳过；发现新版本则自动构建并推送镜像。
+
+GitHub Actions 定时任务可能出现延迟。公开仓库 60 天没有活动时，定时任务可能被自动停用，需要到 Actions 页面重新启用。
 
 ## 3. 指定上游分支或 Tag
 
@@ -43,19 +46,34 @@ Actions → 点开某次运行：**Summary** 页面显示 Commit SHA、分支或
 已拉取的镜像可这样查：
 
 ```bash
-docker image inspect ghcr.io/<用户名>/<仓库名>:latest \
+docker image inspect ghcr.io/lingdu2016/dsweb2api:latest \
   --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}'
 ```
 
 ## 5. 镜像地址与拉取
 
+镜像地址：
+
+```text
+ghcr.io/lingdu2016/dsweb2api:latest
+```
+
+拉取镜像：
+
 ```bash
-docker pull ghcr.io/<用户名>/<仓库名>:latest
+docker pull ghcr.io/lingdu2016/dsweb2api:latest
 ```
 
 新建的 GHCR 包默认是私有的，二选一：
+
 - 包页面 → Package settings → Change visibility → Public（公开后任何人都能拉取）。
-- 保持私有：创建只含 `read:packages` 权限的 Personal access token (classic)，然后 `docker login ghcr.io -u <用户名>`，密码填该 token。第三方平台则填到它的“镜像仓库凭证”中。
+- 保持私有：创建只含 `read:packages` 权限的 Personal access token (classic)，然后执行：
+
+```bash
+docker login ghcr.io -u lingdu2016
+```
+
+密码填该 token。第三方平台则填到它的“镜像仓库凭证”中。
 
 镜像目前只构建 `linux/amd64`。
 
@@ -63,7 +81,7 @@ docker pull ghcr.io/<用户名>/<仓库名>:latest
 
 | 配置项 | 值 |
 |---|---|
-| 镜像 | `ghcr.io/<用户名>/<仓库名>:latest` |
+| 镜像 | `ghcr.io/lingdu2016/dsweb2api:latest` |
 | 容器端口 | `8080` |
 | 持久化目录 | `/app/data` |
 | 必填环境变量 | `DEEPSEEK_ADMIN_PASSWORD` |
@@ -80,7 +98,7 @@ docker run -d --name web2api --restart unless-stopped \
   -v /opt/web2api/data:/app/data \
   -e DEEPSEEK_ADMIN_PASSWORD='换成你的强密码' \
   -e DEEPSEEK_ENCRYPTION_KEY='换成你的密钥' \
-  ghcr.io/<用户名>/<仓库名>:latest
+  ghcr.io/lingdu2016/dsweb2api:latest
 ```
 
 ### Docker Compose（YAML）部署
@@ -90,7 +108,7 @@ docker run -d --name web2api --restart unless-stopped \
 ```yaml
 services:
   web2api:
-    image: ghcr.io/<用户名>/<仓库名>:latest
+    image: ghcr.io/lingdu2016/dsweb2api:latest
     container_name: web2api
     restart: unless-stopped
     ports:
@@ -104,7 +122,7 @@ services:
 
 在同目录新建 `.env`（不要提交到 GitHub）：
 
-```
+```dotenv
 HOST_PORT=9000
 DEEPSEEK_ADMIN_PASSWORD=换成你的强密码
 DEEPSEEK_ENCRYPTION_KEY=
@@ -129,9 +147,17 @@ docker compose up -d
 
 ## 8. 挂载 /app/data
 
-容器以 UID/GID `10001` 运行，宿主机目录必须对它可写：`sudo chown -R 10001:10001 <目录>`。
+容器以 UID/GID `10001` 运行，宿主机目录必须对它可写：
 
-如果平台不允许改目录属主，请改用平台的“数据卷 / Volume”功能。Docker 命名卷首次挂载时会继承镜像内的属主：`-v web2api-data:/app/data`。
+```bash
+sudo chown -R 10001:10001 <目录>
+```
+
+如果平台不允许改目录属主，请改用平台的“数据卷 / Volume”功能。Docker 命名卷首次挂载时会继承镜像内的属主：
+
+```bash
+-v web2api-data:/app/data
+```
 
 目录内包含账号凭证和 API Key 数据库，请备份并限制访问。
 
@@ -152,7 +178,7 @@ docker compose up -d
 生成加密密钥：
 
 ```bash
-docker run --rm ghcr.io/<用户名>/<仓库名>:latest \
+docker run --rm ghcr.io/lingdu2016/dsweb2api:latest \
   python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
 ```
 
@@ -160,7 +186,7 @@ docker run --rm ghcr.io/<用户名>/<仓库名>:latest \
 
 ## 10. 添加 DeepSeek 账号
 
-1. 浏览器登录 <https://chat.deepseek.com>，按 F12 打开 **Network**，发一条消息。
+1. 浏览器登录 https://chat.deepseek.com，按 F12 打开 **Network**，发一条消息。
 2. 点开一个请求（如 `chat/completion`），从请求头复制 `Authorization` 中 `Bearer` 后面的值（Token）和完整的 `Cookie`。
 3. 打开 `http://你的地址:8080/webui`，用管理密码登录。
 4. 进入账号池页面 → **添加账号**，粘贴 Token 和 Cookies。
@@ -180,21 +206,32 @@ curl http://你的地址:8080/v1/chat/completions \
 
 ## 12. 更新镜像
 
-等定时任务构建完成，或手动运行工作流，然后在平台上点“重新拉取并部署”。命令行：
+**自动更新检查时间：每月 25 日北京时间 11:00（UTC 03:00）。**
+
+GitHub Actions 自动检查上游是否有新提交或版本 Tag：
+
+- 有新版本：自动构建并推送 GHCR。
+- 没有新版本：跳过构建。
+- 也可以进入 Actions 页面手动运行工作流。
+
+更新完成后，在平台上点击“重新拉取并部署”。
+
+命令行更新：
 
 ```bash
-docker pull ghcr.io/<用户名>/<仓库名>:latest
+docker pull ghcr.io/lingdu2016/dsweb2api:latest
 docker rm -f web2api
-# 再次执行第 6 节的 docker run
 ```
 
-使用 Compose 部署时改为：
+然后重新执行第 6 节的 `docker run` 命令。
+
+使用 Compose 部署时执行：
 
 ```bash
 docker compose pull && docker compose up -d
 ```
 
-数据保留在挂载目录中。回滚时把标签换成旧的版本号或 `sha-...`。更新后管理后台需要重新登录。
+数据保留在挂载目录中。回滚时把镜像标签换成旧的版本号或 `sha-...`。更新后管理后台需要重新登录。
 
 ## 13. 排查
 
