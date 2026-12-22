@@ -1,0 +1,209 @@
+name: Build image
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "上游分支或 Tag（如 main、v4.3.1），留空 = 默认分支"
+        required: false
+        type: string
+        default: ""
+  schedule:
+    - cron: "17 */6 * * *"   # UTC，每 6 小时检查一次
+  push:
+    branches: [main]
+    paths:
+      - Dockerfile
+      - .dockerignore
+      - .github/workflows/build-image.yml
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: build-image
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: https://github.com/snake-aabb-wtf/deepseek-web2api-free.git
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out this repository
+        uses: actions/checkout@v7
+
+      - name: Clone upstream
+        id: src
+        env:
+          REF: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          git clone --quiet "$UPSTREAM_REPO" upstream
+          cd upstream
+          DEFAULT_BRANCH="$(git symbolic-ref --short refs/remotes/origin/HEAD)"
+          DEFAULT_BRANCH="${DEFAULT_BRANCH#origin/}"
+          REF="${REF:-$DEFAULT_BRANCH}"
+
+          if git show-ref --verify --quiet "refs/tags/$REF"; then
+            git checkout --quiet --detach "refs/tags/$REF"
+            KIND=tag
+          elif git show-ref --verify --quiet "refs/remotes/origin/$REF"; then
+            git checkout --quiet --detach "refs/remotes/origin/$REF"
+            KIND=branch
+          else
+            echo "::error::上游不存在分支或 Tag：$REF"
+            exit 1
+          fi
+
+          SHA="$(git rev-parse HEAD)"
+          # 版本 Tag：指定了 Tag 就用它，否则取指向当前提交的 v* Tag
+          if [ "$KIND" = tag ]; then
+            VERSION="$REF"
+          else
+            VERSION="$(git tag --points-at HEAD --list 'v*' --sort=-v:refname | head -n1)"
+          fi
+          # 仅当构建内容等于上游默认分支最新提交时更新 latest
+          LATEST=false
+          if [ "$SHA" = "$(git rev-parse "refs/remotes/origin/$DEFAULT_BRANCH")" ]; then
+            LATEST=true
+          fi
+
+          echo "实际检出的 Commit SHA: $SHA"
+          echo "实际使用的${KIND}: $REF"
+          echo "版本 Tag: ${VERSION:-无}"
+          {
+            echo "### 上游源码"
+            echo "- Commit: \`$SHA\`"
+            echo "- ${KIND}: \`$REF\`"
+            echo "- 版本 Tag: \`${VERSION:-无}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
+          {
+            echo "sha=$SHA"
+            echo "version=$VERSION"
+            echo "image=$IMAGE"
+            echo "tags<<TAGS_EOF"
+            echo "$IMAGE:sha-${SHA:0:12}"
+            if [ -n "$VERSION" ]; then echo "$IMAGE:${VERSION//\//-}"; fi
+            if [ "$LATEST" = true ]; then echo "$IMAGE:latest"; fi
+            echo "TAGS_EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Skip if already built (schedule only)
+        id: check
+        env:
+          IMAGE: ${{ steps.src.outputs.image }}
+          SHA: ${{ steps.src.outputs.sha }}
+          VERSION: ${{ steps.src.outputs.version }}
+        run: |
+          BUILD=true
+          if [ "$GITHUB_EVENT_NAME" = schedule ] \
+             && docker buildx imagetools inspect "$IMAGE:sha-${SHA:0:12}" >/dev/null 2>&1; then
+            if [ -z "$VERSION" ] || docker buildx imagetools inspect "$IMAGE:$VERSION" >/dev/null 2>&1; then
+              BUILD=false
+              echo "上游没有更新，跳过构建。" | tee -a "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+          echo "build=$BUILD" >> "$GITHUB_OUTPUT"
+
+      - name: Verify upstream layout
+        if: steps.check.outputs.build == 'true'
+        working-directory: upstream
+        run: |
+          FAIL=0
+          err() { echo "::error::$1"; FAIL=1; }
+          for f in server.py requirements.txt sha3_wasm_bg.wasm adapter.py \
+                   webui-new/package.json webui-new/package-lock.json webui-new/.npmrc \
+                   webui-new/index.html webui-new/src/main.tsx webui-new/vite.config.ts \
+                   webui-new/tsconfig.json webui-new/tsconfig.node.json \
+                   webui-new/tailwind.config.ts webui-new/postcss.config.cjs; do
+            [ -f "$f" ] || err "缺少 $f：上游结构已变化，请检查 Dockerfile 的 COPY 指令和本检查清单"
+          done
+          [ "$FAIL" = 0 ] || exit 1
+
+          grep -q 'if __name__ == "__main__":' server.py && grep -q 'uvicorn.run(' server.py \
+            || err "server.py 启动入口已变化：修改 Dockerfile 末尾 CMD 中的 python server.py"
+          grep -q 'os.environ.get("HOST"' server.py && grep -q 'os.environ.get("PORT"' server.py \
+            || err "server.py 不再读取 HOST/PORT：修改 Dockerfile 阶段 3 的 ENV 和 CMD"
+          grep -q '"/health"' server.py \
+            || err "/health 接口已变化：修改 Dockerfile 的 HEALTHCHECK"
+          grep -q '"webui-new", "dist"' server.py \
+            || err "WebUI 读取目录已变化：修改 Dockerfile 阶段 3 的 COPY --from=webui"
+          grep -q 'sha3_wasm_bg.wasm' adapter.py \
+            || err "WASM 文件引用已变化：检查 Dockerfile 阶段 3 的 test -f"
+          jq -e '.scripts.build | test("vite build")' webui-new/package.json >/dev/null \
+            || err "WebUI 构建命令已变化：修改 Dockerfile 阶段 1 的 npm run build"
+          grep -q "outDir: 'dist'" webui-new/vite.config.ts \
+            || err "WebUI 输出目录已变化：修改 Dockerfile 阶段 1 和阶段 3 中的 dist"
+          [ "$FAIL" = 0 ] || exit 1
+          echo "上游结构检查通过"
+
+      - name: Set up Buildx
+        if: steps.check.outputs.build == 'true'
+        uses: docker/setup-buildx-action@v4
+
+      - name: Prepare build context
+        if: steps.check.outputs.build == 'true'
+        run: cp .dockerignore upstream/.dockerignore
+
+      - name: Build test image
+        if: steps.check.outputs.build == 'true'
+        uses: docker/build-push-action@v7
+        with:
+          context: ./upstream
+          file: ./Dockerfile
+          platforms: linux/amd64
+          pull: true
+          load: true
+          tags: local/web2api:test
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke test image
+        if: steps.check.outputs.build == 'true'
+        run: |
+          set -euo pipefail
+          docker run -d --name t -p 18080:8080 \
+            -e DEEPSEEK_ADMIN_PASSWORD="$(openssl rand -hex 24)" local/web2api:test
+          trap 'docker logs t; docker rm -f t >/dev/null' EXIT
+          curl -fsS --retry 30 --retry-delay 2 --retry-all-errors http://127.0.0.1:18080/health
+          echo
+          curl -fsS http://127.0.0.1:18080/webui | grep -qi '<!doctype html' \
+            || { echo "::error::WebUI 未正确打包"; exit 1; }
+          docker exec t python -c "from wasmtime import Engine, Module; Module(Engine(), open('/app/sha3_wasm_bg.wasm','rb').read())"
+          [ "$(docker exec t id -u)" = 10001 ]
+          docker exec t test -w /app/data
+
+      - name: Push image
+        if: steps.check.outputs.build == 'true'
+        uses: docker/build-push-action@v7
+        with:
+          context: ./upstream
+          file: ./Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.src.outputs.tags }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ steps.src.outputs.sha }}
+            org.opencontainers.image.version=${{ steps.src.outputs.version }}
+          cache-from: type=gha
+
+      - name: Summary
+        if: steps.check.outputs.build == 'true'
+        env:
+          TAGS: ${{ steps.src.outputs.tags }}
+        run: |
+          { echo "### 已推送镜像"; echo '```'; echo "$TAGS"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"

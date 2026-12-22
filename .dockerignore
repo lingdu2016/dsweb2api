@@ -1,0 +1,21 @@
+# 工作流会把本文件复制到上游源码根目录（构建上下文）后生效
+.git
+**/.git
+.github
+**/__pycache__
+**/*.pyc
+**/.env
+**/.env.*
+data
+**/.venv
+**/venv
+**/node_modules
+**/*.log
+**/logs
+**/.pytest_cache
+**/.cache
+**/.vite
+**/*.tsbuildinfo
+webui-new/dist
+webui-new/dist.bak-*
+tmp
